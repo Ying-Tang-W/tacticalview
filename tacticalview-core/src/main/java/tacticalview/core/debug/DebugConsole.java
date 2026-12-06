@@ -13,7 +13,7 @@ import tacticalview.core.anim.AnimationPlayer;
 public final class DebugConsole {
     public static final List<String> COMMANDS = List.of(
             "help", "status", "list", "play", "next", "prev", "restart", "pause", "resume", "seek", "speed",
-            "mode", "fade", "pose", "scale", "yaw", "offset", "here", "light", "emissive", "blenddepth", "announce", "reset");
+            "mode", "fade", "pose", "scale", "yaw", "offset", "here", "light", "emissive", "blend", "layers", "announce", "reset");
 
     private final AnimationPlayer player;
     private final DebugSettings s;
@@ -149,11 +149,15 @@ public final class DebugConsole {
                 s.emissiveMul = clamp(Float.parseFloat(a[1]), 0f, 20f);
                 out.add("自发光倍率 " + fmt(s.emissiveMul));
             }
-            case "blenddepth" -> {
-                if (a.length < 2) { out.add("用法：/tv blenddepth <on|off>（当前 " + (s.blendDepthWrite ? "on" : "off")
-                        + "；off = 半透明部分互不遮挡，on = 云不会盖到半透明部分，但半透明会互相挡）"); return; }
-                s.blendDepthWrite = a[1].equalsIgnoreCase("on");
-                out.add("半透明写深度 " + (s.blendDepthWrite ? "开" : "关"));
+            case "blend" -> {
+                if (a.length < 2) { out.add("用法：/tv blend <on|off>（当前 " + (s.blendPass ? "on" : "off") + "；off = 不画半透明部分，用来排查）"); return; }
+                s.blendPass = a[1].equalsIgnoreCase("on");
+                out.add("半透明部分 " + (s.blendPass ? "开" : "关"));
+            }
+            case "layers" -> {
+                if (a.length < 2) { out.add("用法：/tv layers <1~512>（当前 " + s.blendLayers + "；半透明按深度分的层数，越大顺序越准、绘制次数越多）"); return; }
+                s.blendLayers = Math.max(1, Math.min(512, Integer.parseInt(a[1])));
+                out.add("半透明深度层数 " + s.blendLayers);
             }
             case "announce" -> {
                 if (a.length < 2) { out.add("用法：/tv announce <on|off>（当前 " + (s.announce ? "on" : "off") + "）"); return; }
@@ -179,7 +183,7 @@ public final class DebugConsole {
         out.add("/tv status | list | play <序号|名称> | next | prev | restart");
         out.add("/tv pause | resume | seek <秒> | speed <x> | fade <秒> | mode <playlist|loop|once>");
         out.add("/tv pose <anim|rest> | scale <x> | yaw <度> | offset <x y z> | here");
-        out.add("/tv light <方块> <天空> | emissive <x> | blenddepth <on|off> | announce <on|off> | reset");
+        out.add("/tv light <方块> <天空> | emissive <x> | blend <on|off> | layers <n> | announce <on|off> | reset");
     }
 
     private void status(List<String> out) {

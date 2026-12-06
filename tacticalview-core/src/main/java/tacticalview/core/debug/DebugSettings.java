@@ -11,8 +11,10 @@ public final class DebugSettings {
     public volatile float emissiveMul = 1f;
     /** true = 不播动画，显示绑定/静息姿态。 */
     public volatile boolean restPose = false;
-    /** true = 半透明三角形也写深度（默认 false：半透明之间不互相挡，但云会盖在它们上面）。 */
-    public volatile boolean blendDepthWrite = false;
+    /** false = 不画半透明部分（调试用）。 */
+    public volatile boolean blendPass = true;
+    /** 半透明部分按深度分的层数：越大顺序越准，但绘制段数越多。 */
+    public volatile int blendLayers = 48;
     /** true = 每次切换片段时在聊天栏提示。 */
     public volatile boolean announce = false;
     /** /tv here：把模型重新放到玩家面前。由渲染层赋值。 */
@@ -34,7 +36,8 @@ public final class DebugSettings {
         skyLight = 15f;
         emissiveMul = 1f;
         restPose = false;
-        blendDepthWrite = false;
+        blendPass = true;
+        blendLayers = 48;
     }
 
     public float defaultScale() { return defaultScale; }

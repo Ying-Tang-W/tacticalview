@@ -70,7 +70,7 @@ java -cp /tmp/tv-out tacticalview.core.SelfTest      # 期望输出：ALL OK (92
 | `/tv pose <anim\|rest>` | 动画姿态 / 静息姿态 |
 | `/tv scale <x>` `yaw <度>` `offset <x y z>` `here` | 缩放、朝向微调、位置偏移、重新放到面前 |
 | `/tv light <方块> <天空>` `emissive <x>` | 光照等级 0~15、自发光倍率 |
-| `/tv blenddepth <on\|off>` | 半透明部分是否写深度。off（默认）：腿/丝带/裙子互不遮挡、云透得出来；on：云不会盖到半透明部分，但半透明会互相挡 |
+| `/tv blend <on\|off>` `layers <n>` | 半透明部分开关（排查用）、半透明按深度分的层数（默认 48，越大顺序越准、绘制次数越多） |
 | `/tv announce <on\|off>` | 每次切换动画时在聊天栏提示（日志里始终会记录） |
 | `/tv reset` | 恢复默认（顺序循环、1x、从第 1 段开始） |
 
