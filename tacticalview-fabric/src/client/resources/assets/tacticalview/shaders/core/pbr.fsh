@@ -22,6 +22,7 @@ layout(location = 0) out vec4 fragColor;
 
 // 约定（借用原版 DynamicTransforms 里现成的两个槽位，不用额外声明 uniform）：
 //   ColorModulator.xy = 方块光 / 天空光 (0..1)
+//   ColorModulator.z  = 自发光倍率（材质 KHR_materials_emissive_strength * 调试倍率）
 //   ModelOffset.xy    = glTF 材质的 metallicFactor / roughnessFactor
 //   ModelOffset.z     = 1 表示半透明（alpha 混合），0 表示不透明/镂空
 const float PI = 3.14159265359;
@@ -70,7 +71,7 @@ void main() {
     vec4 mr = texture(TvMetalRough, texCoord0);
     float roughness = clamp(mr.g * ModelOffset.y, 0.04, 1.0);
     float metallic = clamp(mr.b * ModelOffset.x, 0.0, 1.0);
-    vec3 emissive = toLinear(texture(TvEmissive, texCoord0).rgb);
+    vec3 emissive = toLinear(texture(TvEmissive, texCoord0).rgb) * ColorModulator.z;
 
     vec3 N = normalize(viewNormal);
     vec3 T = normalize(viewTangent.xyz - N * dot(N, viewTangent.xyz));

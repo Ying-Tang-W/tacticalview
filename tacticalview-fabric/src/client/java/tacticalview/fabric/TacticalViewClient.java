@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tacticalview.core.event.EventBus;
 import tacticalview.core.lod.LodSelector;
+import tacticalview.fabric.debug.TvCommands;
 import tacticalview.fabric.render.TacticalRenderer;
 
 /** 客户端入口。阶段 2 起在这里注册资源加载、实体渲染器、调试面板。 */
@@ -23,5 +24,8 @@ public class TacticalViewClient implements ClientModInitializer {
 
         // 渲染闭环：进入世界后，玩家前方 3 格会出现一个六色测试立方体
         TacticalRenderer.init();
+
+        // 调试指令：游戏内输入 /tv help
+        TvCommands.register();
     }
 }

@@ -291,6 +291,13 @@ public final class GltfLoader {
             }
             mat.alphaMode = Json.str(m, "alphaMode", "OPAQUE");
             mat.emissive = Json.floats(m, "emissiveFactor", mat.emissive);
+            Map<String, Object> ext = Json.obj(m.get("extensions"));
+            if (ext != null) {
+                Map<String, Object> strength = Json.obj(ext.get("KHR_materials_emissive_strength"));
+                if (strength != null) {
+                    mat.emissiveStrength = Json.f(strength, "emissiveStrength", 1f);
+                }
+            }
             mat.normalImage = textureImage(Json.obj(m.get("normalTexture")), textures);
             mat.occlusionImage = textureImage(Json.obj(m.get("occlusionTexture")), textures);
             mat.emissiveImage = textureImage(Json.obj(m.get("emissiveTexture")), textures);

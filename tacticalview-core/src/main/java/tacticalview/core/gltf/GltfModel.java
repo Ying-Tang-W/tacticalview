@@ -65,6 +65,8 @@ public final class GltfModel {
         public float metallic = 1f;
         public float roughness = 1f;
         public float[] emissive = {0, 0, 0};
+        /** KHR_materials_emissive_strength：自发光倍率，默认 1（本模型的眼罩 = 10、红飘带 = 5）。 */
+        public float emissiveStrength = 1f;
         /** OPAQUE / MASK / BLEND（glTF alphaMode）。 */
         public String alphaMode = "OPAQUE";
         /** 纹理对应的 Image 下标，-1 表示没有。 */

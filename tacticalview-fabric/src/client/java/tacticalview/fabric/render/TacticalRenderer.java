@@ -71,12 +71,13 @@ public final class TacticalRenderer {
     /** 模型加载失败时回退用的测试立方体。 */
     private volatile GeometryRenderState testState;
     /** 锚点所属的玩家对象：换世界/重生会产生新的 LocalPlayer，借此重新定位。 */
-    private LocalPlayer anchoredFor;
+    private volatile LocalPlayer anchoredFor;
     private double anchorX, anchorY, anchorZ;
     private float anchorYaw;
 
     private ModelInstance model;
     private final long startNanos = System.nanoTime();
+    private long lastExtractNanos = System.nanoTime();
 
     private StagedVertexBuffer.Draw pendingDraw;
     private boolean warnedBadTopology;
@@ -87,9 +88,15 @@ public final class TacticalRenderer {
         return INSTANCE;
     }
 
+    /** /tv here：下一帧起把模型重新放到玩家面前（朝向面对玩家）。 */
+    public void reanchor() {
+        this.anchoredFor = null;
+    }
+
     public static void init() {
         INSTANCE.loadTestModel();
         PbrModelRenderer.getInstance().load();
+        PbrModelRenderer.getInstance().settings().onReanchor = INSTANCE::reanchor;
         LevelExtractionEvents.END_EXTRACTION.register(INSTANCE::extract);
         LevelRenderEvents.BEFORE_RENDER_PASS.register(INSTANCE::prepare);
         LevelRenderEvents.END_MAIN.register(_ -> STAGED_BUFFER.endFrame());
@@ -159,8 +166,13 @@ public final class TacticalRenderer {
         float seconds0 = (System.nanoTime() - startNanos) / 1_000_000_000f;
         double rightX = Math.cos(this.anchorYaw), rightZ = -Math.sin(this.anchorYaw);
         PbrModelRenderer pbr = PbrModelRenderer.getInstance();
+        long nowNanos = System.nanoTime();
+        // 动画时间线按真实时间推进；卡顿或切回游戏时限制单次步长，避免动画跳变
+        float dt = Math.min((nowNanos - lastExtractNanos) / 1_000_000_000f, 0.1f);
+        lastExtractNanos = nowNanos;
         pbr.place(this.anchorX, this.anchorY + pbr.yOffset(), this.anchorZ,
                 pbr.spins() ? seconds0 * 0.6f : this.anchorYaw);
+        pbr.tick(dt);
         ModelInstance m = this.model;
         if (m != null) {
             float seconds = (System.nanoTime() - startNanos) / 1_000_000_000f;
