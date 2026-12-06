@@ -24,7 +24,7 @@ layout(location = 0) out vec4 fragColor;
 //   ColorModulator.xy = 方块光 / 天空光 (0..1)
 //   ColorModulator.z  = 自发光倍率（材质 KHR_materials_emissive_strength * 调试倍率）
 //   ModelOffset.xy    = glTF 材质的 metallicFactor / roughnessFactor
-//   ModelOffset.z     = 1 半透明（alpha 混合）；0 不透明/镂空（alpha<0.5 丢弃）；2 完全不透明（忽略贴图 alpha）
+//   ModelOffset.z     = 1 表示半透明（alpha 混合），0 表示不透明/镂空
 const float PI = 3.14159265359;
 const float EXPOSURE = 1.1;
 
@@ -63,9 +63,8 @@ vec3 shadeLight(vec3 L, vec3 N, vec3 V, vec3 albedo, float metallic, float rough
 
 void main() {
     vec4 base = texture(TvBaseColor, texCoord0);
-    bool blendMode = ModelOffset.z > 0.5 && ModelOffset.z < 1.5;
-    bool ignoreAlpha = ModelOffset.z > 1.5;
-    if (!blendMode && !ignoreAlpha && base.a < 0.5) {
+    bool blendMode = ModelOffset.z > 0.5;
+    if (!blendMode && base.a < 0.5) {
         discard; // 头发/睫毛等镂空部分
     }
     vec3 albedo = toLinear(base.rgb);
