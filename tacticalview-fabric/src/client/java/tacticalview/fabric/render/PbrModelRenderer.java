@@ -140,6 +140,8 @@ public final class PbrModelRenderer {
         float emissiveStrength = 1f;
         /** 按三角形拆开：不透明/镂空三角形，和真正半透明的三角形（共用同一份顶点）。 */
         int[] opaqueIdx, blendIdx = new int[0];
+        /** 贴图 alpha 只是明暗渐变（如丝袜）：整件当实心画，忽略 alpha。 */
+        boolean ignoreAlpha;
         float dist2;
         GpuBuffer vertexBuffer, indexOpaque, indexBlend;
         GpuTextureView baseColor, metalRough, normal, emissive;
@@ -241,7 +243,14 @@ public final class PbrModelRenderer {
                         // 逐个三角形看它的 UV 实际采到的贴图 alpha，真正半透明的才走混合
                         if (mat.baseColorImage >= 0) {
                             BufferedImage img = decoded.computeIfAbsent(mat.baseColorImage, i -> decode(g, i));
-                            splitTriangles(part, img);
+                            // 材质声明 OPAQUE、且贴图里没有真正透明的像素（alpha 只是渐变）：整件当实心画。
+                            // 腿就是这种：丝袜渐变带的后面没有别的网格，按半透明画会直接露出背景。
+                            // 红飘带虽然也标 OPAQUE，但有近三成像素几乎全透明，所以不会被误判。
+                            if ("OPAQUE".equalsIgnoreCase(mat.alphaMode) && hasNoRealTransparency(img)) {
+                                part.ignoreAlpha = true;
+                            } else {
+                                splitTriangles(part, img);
+                            }
                         }
                     }
                     tris += part.indices.length / 3;
@@ -330,6 +339,21 @@ public final class PbrModelRenderer {
         }
         part.opaqueIdx = java.util.Arrays.copyOf(op, no);
         part.blendIdx = java.util.Arrays.copyOf(bl, nb);
+    }
+
+    /** 贴图有 alpha 通道，但几乎没有（<1%）近乎全透明的像素（alpha < 48）。 */
+    private static boolean hasNoRealTransparency(BufferedImage img) {
+        if (img == null || !img.getColorModel().hasAlpha()) {
+            return false;
+        }
+        long n = 0, clear = 0;
+        for (int y = 0; y < img.getHeight(); y++) {
+            for (int x = 0; x < img.getWidth(); x++) {
+                n++;
+                if ((img.getRGB(x, y) >>> 24) < 48) clear++;
+            }
+        }
+        return clear * 100L < n;
     }
 
     private static boolean isGradientAlpha(BufferedImage img, float u, float v) {
@@ -567,7 +591,7 @@ public final class PbrModelRenderer {
                 }
                 // xy = 方块光/天空光，z = 自发光倍率（材质 emissive_strength * 全局调试倍率）
                 colorModulator.set(block, sky, part.emissiveStrength * settings.emissiveMul, 1f);
-                part.factors.z = blendPhase ? 1f : 0f;
+                part.factors.z = blendPhase ? 1f : (part.ignoreAlpha ? 2f : 0f);
                 GpuBufferSlice dyn = RenderSystem.getDynamicUniforms().writeTransform(mv, colorModulator, part.factors, textureMatrix);
                 pass.setUniform("DynamicTransforms", dyn);
                 pass.setUniform("TvBaseColor", part.baseColor, linear);
