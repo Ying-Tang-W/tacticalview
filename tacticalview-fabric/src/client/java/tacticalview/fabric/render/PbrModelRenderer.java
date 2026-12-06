@@ -101,10 +101,9 @@ public final class PbrModelRenderer {
                     .build());
 
     /**
-     * 半透明版本：标准 alpha 混合，做深度测试但不写深度。
-     * 半透明部件按"部件中心"排序，丝带这类大部件排序不可能精确；如果写深度，先画的丝带会把
-     * 它后面的腿整块挡掉（深度测试不通过）。不写深度时，后面的东西仍会被叠加画出来，只是叠加顺序可能略有偏差。
-     * 比较方式沿用 DEFAULT 的（本版本是反向 Z）。
+     * 半透明版本：标准 alpha 混合，写入深度（否则会被之后绘制的天空、云盖掉）。
+     * 只有"真正半透明的三角形"才走这条管线（丝带、薄纱），皮肤等不透明三角形走上面的不透明管线，
+     * 并且不透明的先画，所以丝带不会再把后面的腿挡掉。
      */
     private static final RenderPipeline PIPELINE_BLEND = RenderPipelines.register(
             RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
@@ -117,7 +116,7 @@ public final class PbrModelRenderer {
                     .withBindGroupLayout(BindGroupLayouts.LIGHTING)
                     .withBindGroupLayout(TEXTURES)
                     .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
-                    .withDepthStencilState(Optional.of(new DepthStencilState(DepthStencilState.DEFAULT.depthTest(), false)))
+                    .withDepthStencilState(Optional.of(DepthStencilState.DEFAULT))
                     .withCull(false)
                     .build());
 
@@ -139,9 +138,10 @@ public final class PbrModelRenderer {
         final float[] bounds;
         final Vector3f factors = new Vector3f();
         float emissiveStrength = 1f;
-        boolean blend;
+        /** 按三角形拆开：不透明/镂空三角形，和真正半透明的三角形（共用同一份顶点）。 */
+        int[] opaqueIdx, blendIdx = new int[0];
         float dist2;
-        GpuBuffer vertexBuffer, indexBuffer;
+        GpuBuffer vertexBuffer, indexOpaque, indexBlend;
         GpuTextureView baseColor, metalRough, normal, emissive;
         /** 蒙皮部件每帧复用的上传缓冲（直接内存）。 */
         ByteBuffer upload;
@@ -151,6 +151,7 @@ public final class PbrModelRenderer {
             this.skinned = null;
             this.material = mesh.material;
             this.indices = mesh.indices;
+            this.opaqueIdx = mesh.indices;
             this.uvs = mesh.uvs;
             this.bounds = mesh.bounds;
         }
@@ -160,8 +161,13 @@ public final class PbrModelRenderer {
             this.skinned = skinned;
             this.material = skinned.material;
             this.indices = skinned.indices;
+            this.opaqueIdx = skinned.indices;
             this.uvs = skinned.uvs;
             this.bounds = skinned.bounds;
+        }
+
+        boolean hasBlend() {
+            return blendIdx.length > 0;
         }
     }
 
@@ -231,17 +237,15 @@ public final class PbrModelRenderer {
                     if (part.material >= 0 && part.material < g.materials.size()) {
                         GltfModel.Material mat = g.materials.get(part.material);
                         part.emissiveStrength = mat.emissiveStrength;
-                        // 不看 alphaMode（很多导出的模型没标 BLEND，但贴图里带着渐变透明度）：
-                        // 直接看这个部件的 UV 实际采到的贴图区域有没有半透明
+                        // 不看 alphaMode（它按整个材质标，皮肤和丝带常常混在同一材质里）：
+                        // 逐个三角形看它的 UV 实际采到的贴图 alpha，真正半透明的才走混合
                         if (mat.baseColorImage >= 0) {
                             BufferedImage img = decoded.computeIfAbsent(mat.baseColorImage, i -> decode(g, i));
-                            part.blend = usesTranslucentTexels(part.uvs, img);
+                            splitTriangles(part, img);
                         }
                     }
                     tris += part.indices.length / 3;
                 }
-                // 不透明部分在前，半透明在后
-                built.sort(java.util.Comparator.comparing((Part pt) -> pt.blend));
                 this.gltf = g;
                 this.spec = sp;
                 this.parts.addAll(built);
@@ -257,7 +261,10 @@ public final class PbrModelRenderer {
                         TacticalViewClient.LOGGER.info("  animation {}: {} ({}s)", i + 1, player.shortName(i), player.clipDuration(i));
                     }
                 }
-                TacticalViewClient.LOGGER.info("PBR translucent parts: {}", parts.stream().filter(pt -> pt.blend).count());
+                int blendTris = 0;
+                for (Part pt : parts) blendTris += pt.blendIdx.length / 3;
+                TacticalViewClient.LOGGER.info("PBR translucent triangles: {} of {} ({} parts have any)", blendTris, tris,
+                        parts.stream().filter(Part::hasBlend).count());
                 TacticalViewClient.LOGGER.info("PBR model {} baked: {} parts, {} triangles", sp.path(), parts.size(), tris);
                 return;
             } catch (Exception e) {
@@ -288,22 +295,50 @@ public final class PbrModelRenderer {
         }
     }
 
-    /** 按顶点 UV 采样贴图 alpha：超过 3% 的采样点 alpha < 245 就认为这个部件是半透明的。 */
-    private static boolean usesTranslucentTexels(float[] uvs, BufferedImage img) {
+    /**
+     * 把部件的三角形分成"不透明/镂空"和"半透明"两组：在三角形三个顶点和重心处采样贴图 alpha，
+     * 只要有一个采样点落在渐变区（8 <= alpha < 245）就算半透明。alpha 接近 0 的是镂空（头发、睫毛），
+     * 由着色器 discard，仍按不透明处理。
+     */
+    private static void splitTriangles(Part part, BufferedImage img) {
+        int[] idx = part.indices;
         if (img == null || !img.getColorModel().hasAlpha()) {
-            return false;
+            part.opaqueIdx = idx;
+            part.blendIdx = new int[0];
+            return;
         }
-        int n = uvs.length / 2, hits = 0, step = Math.max(1, n / 4000);
-        int samples = 0;
-        for (int i = 0; i < n; i += step) {
-            float u = uvs[i * 2] - (float) Math.floor(uvs[i * 2]);
-            float v = uvs[i * 2 + 1] - (float) Math.floor(uvs[i * 2 + 1]);
-            int x = Math.min(img.getWidth() - 1, (int) (u * img.getWidth()));
-            int y = Math.min(img.getHeight() - 1, (int) (v * img.getHeight()));
-            if ((img.getRGB(x, y) >>> 24) < 245) hits++;
-            samples++;
+        int[] op = new int[idx.length], bl = new int[idx.length];
+        int no = 0, nb = 0;
+        float[] uvs = part.uvs;
+        for (int t = 0; t + 2 < idx.length; t += 3) {
+            float cu = 0, cv = 0;
+            boolean translucent = false;
+            for (int k = 0; k < 3; k++) {
+                float u = uvs[idx[t + k] * 2], v = uvs[idx[t + k] * 2 + 1];
+                cu += u / 3f;
+                cv += v / 3f;
+                translucent |= isGradientAlpha(img, u, v);
+            }
+            translucent |= isGradientAlpha(img, cu, cv);
+            if (translucent) {
+                System.arraycopy(idx, t, bl, nb, 3);
+                nb += 3;
+            } else {
+                System.arraycopy(idx, t, op, no, 3);
+                no += 3;
+            }
         }
-        return samples > 0 && hits * 100L > samples * 3L;
+        part.opaqueIdx = java.util.Arrays.copyOf(op, no);
+        part.blendIdx = java.util.Arrays.copyOf(bl, nb);
+    }
+
+    private static boolean isGradientAlpha(BufferedImage img, float u, float v) {
+        u -= (float) Math.floor(u);
+        v -= (float) Math.floor(v);
+        int x = Math.min(img.getWidth() - 1, (int) (u * img.getWidth()));
+        int y = Math.min(img.getHeight() - 1, (int) (v * img.getHeight()));
+        int a = img.getRGB(x, y) >>> 24;
+        return a >= 8 && a < 245;
     }
 
     public boolean hasModel() {
@@ -325,6 +360,15 @@ public final class PbrModelRenderer {
 
     // ------------------------------------------------------------------ GPU 资源
 
+    private static GpuBuffer indexBuffer(GpuDevice device, int[] indices) {
+        if (indices.length == 0) {
+            return null;
+        }
+        ByteBuffer ib = ByteBuffer.allocateDirect(indices.length * 4).order(ByteOrder.nativeOrder());
+        ib.asIntBuffer().put(indices);
+        return device.createBuffer(() -> "TacticalView PBR indices", GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_COPY_DST, ib);
+    }
+
     private void ensureUploaded() {
         if (uploaded || failed) {
             return;
@@ -343,16 +387,14 @@ public final class PbrModelRenderer {
                     // 蒙皮部件的顶点缓冲每帧重建（见 uploadSkinned），这里只准备复用的上传缓冲
                     part.upload = ByteBuffer.allocateDirect(part.skinned.vertexData.length * 4).order(ByteOrder.nativeOrder());
                 }
-                ByteBuffer ib = ByteBuffer.allocateDirect(part.indices.length * 4).order(ByteOrder.nativeOrder());
-                ib.asIntBuffer().put(part.indices);
-                part.indexBuffer = device.createBuffer(() -> "TacticalView PBR indices",
-                        GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_COPY_DST, ib);
+                part.indexOpaque = indexBuffer(device, part.opaqueIdx);
+                part.indexBlend = indexBuffer(device, part.blendIdx);
 
                 int mi = part.material;
                 GltfModel.Material mat = (mi >= 0 && mi < gltf.materials.size()) ? gltf.materials.get(mi) : new GltfModel.Material();
                 boolean hasMr = mat.metallicRoughnessImage >= 0;
                 // 没有金属度/粗糙度贴图时，glTF 默认的 metallic=1 会让整件东西变成黑色金属，改用非金属的保守值
-                part.factors.set(hasMr ? mat.metallic : 0f, hasMr ? mat.roughness : 0.7f, part.blend ? 1f : 0f);
+                part.factors.set(hasMr ? mat.metallic : 0f, hasMr ? mat.roughness : 0.7f, 0f); // z（是否混合）在 draw() 里按每次绘制设置
                 part.baseColor = texture(device, encoder, mat.baseColorImage, 255, 255, 255);
                 part.metalRough = texture(device, encoder, mat.metallicRoughnessImage, 255, 255, 255);
                 part.normal = texture(device, encoder, mat.normalImage, 128, 128, 255);
@@ -432,16 +474,19 @@ public final class PbrModelRenderer {
             // 模型空间里把骨盆挪到原点、脚底放到 y=0，缩放/转向都绕脚下中心
             modelMatrix.translate(-skinnedModel.pivotX, -skinnedModel.restMinY, -skinnedModel.pivotZ);
         }
-        // 半透明部件按离相机的距离从远到近排序（部件包围盒中心，相机在原点）
+        // 带半透明三角形的部件按离相机的距离从远到近排序（部件包围盒中心，相机在原点）；
+        // 不透明三角形先于所有半透明三角形绘制，所以不透明部分的顺序无所谓
         org.joml.Vector3f c = new org.joml.Vector3f();
         for (Part part : parts) {
-            if (!part.blend) continue;
+            if (!part.hasBlend()) {
+                part.dist2 = 0f;
+                continue;
+            }
             float[] bb = part.bounds;
             modelMatrix.transformPosition((bb[0] + bb[3]) * 0.5f, (bb[1] + bb[4]) * 0.5f, (bb[2] + bb[5]) * 0.5f, c);
             part.dist2 = c.lengthSquared();
         }
-        parts.sort(java.util.Comparator.comparing((Part pt) -> pt.blend)
-                .thenComparing((Part pt) -> pt.blend ? -pt.dist2 : 0f));
+        parts.sort(java.util.Comparator.comparing((Part pt) -> -pt.dist2));
     }
 
     /**
@@ -509,30 +554,31 @@ public final class PbrModelRenderer {
         GpuSampler clamp = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
 
         pass.pushDebugGroup(() -> "TacticalView PBR");
-        boolean currentBlend = false;
-        pass.setPipeline(RenderSystem.getCompiledPipeline(PIPELINE));
-        RenderSystem.bindDefaultUniforms(pass);
-        for (Part part : parts) {
-            if (part.blend != currentBlend) {
-                currentBlend = part.blend;
-                pass.setPipeline(RenderSystem.getCompiledPipeline(currentBlend ? PIPELINE_BLEND : PIPELINE));
-                RenderSystem.bindDefaultUniforms(pass);
+        // 第一遍：所有不透明/镂空三角形；第二遍：半透明三角形，按部件从远到近
+        for (int phase = 0; phase < 2; phase++) {
+            boolean blendPhase = phase == 1;
+            pass.setPipeline(RenderSystem.getCompiledPipeline(blendPhase ? PIPELINE_BLEND : PIPELINE));
+            RenderSystem.bindDefaultUniforms(pass);
+            for (Part part : parts) {
+                GpuBuffer ib = blendPhase ? part.indexBlend : part.indexOpaque;
+                int count = blendPhase ? part.blendIdx.length : part.opaqueIdx.length;
+                if (ib == null || count == 0 || part.vertexBuffer == null) {
+                    continue; // 没有这一类三角形，或蒙皮部件的第一帧结果还没上传
+                }
+                // xy = 方块光/天空光，z = 自发光倍率（材质 emissive_strength * 全局调试倍率）
+                colorModulator.set(block, sky, part.emissiveStrength * settings.emissiveMul, 1f);
+                part.factors.z = blendPhase ? 1f : 0f;
+                GpuBufferSlice dyn = RenderSystem.getDynamicUniforms().writeTransform(mv, colorModulator, part.factors, textureMatrix);
+                pass.setUniform("DynamicTransforms", dyn);
+                pass.setUniform("TvBaseColor", part.baseColor, linear);
+                pass.setUniform("TvMetalRough", part.metalRough, linear);
+                pass.setUniform("TvNormal", part.normal, linear);
+                pass.setUniform("TvEmissive", part.emissive, linear);
+                pass.setUniform("TvLightmap", lightmap, clamp);
+                pass.setVertexBuffer(0, part.vertexBuffer.slice());
+                pass.setIndexBuffer(ib, IndexType.INT);
+                pass.drawIndexed(count, 1, 0, 0, 0);
             }
-            if (part.vertexBuffer == null) {
-                continue; // 蒙皮部件的第一帧结果还没上传
-            }
-            // xy = 方块光/天空光，z = 自发光倍率（材质 emissive_strength * 全局调试倍率）
-            colorModulator.set(block, sky, part.emissiveStrength * settings.emissiveMul, 1f);
-            GpuBufferSlice dyn = RenderSystem.getDynamicUniforms().writeTransform(mv, colorModulator, part.factors, textureMatrix);
-            pass.setUniform("DynamicTransforms", dyn);
-            pass.setUniform("TvBaseColor", part.baseColor, linear);
-            pass.setUniform("TvMetalRough", part.metalRough, linear);
-            pass.setUniform("TvNormal", part.normal, linear);
-            pass.setUniform("TvEmissive", part.emissive, linear);
-            pass.setUniform("TvLightmap", lightmap, clamp);
-            pass.setVertexBuffer(0, part.vertexBuffer.slice());
-            pass.setIndexBuffer(part.indexBuffer, IndexType.INT);
-            pass.drawIndexed(part.indices.length, 1, 0, 0, 0);
         }
         pass.popDebugGroup();
     }
@@ -569,9 +615,11 @@ public final class PbrModelRenderer {
     public void close() {
         for (Part part : parts) {
             if (part.vertexBuffer != null) part.vertexBuffer.close();
-            if (part.indexBuffer != null) part.indexBuffer.close();
+            if (part.indexOpaque != null) part.indexOpaque.close();
+            if (part.indexBlend != null) part.indexBlend.close();
             part.vertexBuffer = null;
-            part.indexBuffer = null;
+            part.indexOpaque = null;
+            part.indexBlend = null;
         }
         for (Retired r : retired) r.buffer().close();
         retired.clear();
