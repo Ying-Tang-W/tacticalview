@@ -191,6 +191,9 @@ public final class PbrModelRenderer {
     private int[] bucketStart = new int[0], bucketCursor = new int[0];
     private int[] runPart = new int[0], runStart = new int[0], runCount = new int[0];
     private int runN;
+    private long[] sortKeys = new long[0];
+    /** 半透明分层用的固定包围球（模型空间）：边界不随当帧三角形分布变化，三角形才不会在层间来回跳。 */
+    private float blendCx, blendCy, blendCz, blendRadius = 1f;
     private float[] blendVerts = new float[0];
     private ByteBuffer blendUpload;
     private GpuBuffer blendVertexBuffer, blendIndexBuffer;
@@ -377,9 +380,25 @@ public final class PbrModelRenderer {
             }
         }
         candDist = new float[n];
+        sortKeys = new long[n];
         sortedIdx = new int[n];
         bucketOf = new int[n];
         blendVerts = new float[n * 3 * 12];
+        float[] u = {Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
+        for (Part p : parts) {
+            for (int a = 0; a < 3; a++) {
+                u[a] = Math.min(u[a], p.bounds[a]);
+                u[a + 3] = Math.max(u[a + 3], p.bounds[a + 3]);
+            }
+        }
+        if (!parts.isEmpty()) {
+            blendCx = (u[0] + u[3]) * 0.5f;
+            blendCy = (u[1] + u[4]) * 0.5f;
+            blendCz = (u[2] + u[5]) * 0.5f;
+            float dx = u[3] - u[0], dy = u[4] - u[1], dz = u[5] - u[2];
+            // 静息姿态的包围球再放大一些：动画里飘带会甩出静息包围盒
+            blendRadius = Math.max(0.1f, 0.5f * (float) Math.sqrt(dx * dx + dy * dy + dz * dz) * 1.4f);
+        }
     }
 
     public boolean hasModel() {
@@ -542,7 +561,7 @@ public final class PbrModelRenderer {
         }
         int layers = Math.max(1, Math.min(settings.blendLayers, 512));
         int pc = parts.size();
-        float dmin = Float.MAX_VALUE, dmax = -Float.MAX_VALUE;
+        float dmax;
         for (int i = 0; i < n; i++) {
             Part part = parts.get(candPart[i]);
             float[] d = part.vertexData();
@@ -553,10 +572,13 @@ public final class PbrModelRenderer {
                     (d[a + 2] + d[b + 2] + d[c + 2]) / 3f, tmpVec);
             float dist = (float) Math.sqrt(tmpVec.lengthSquared());
             candDist[i] = dist;
-            if (dist < dmin) dmin = dist;
-            if (dist > dmax) dmax = dist;
         }
-        float range = Math.max(dmax - dmin, 1e-4f);
+        // 分层范围固定为"相机到模型中心的距离 ± 包围球半径"（缩放后），不用当帧的最近/最远三角形
+        modelMatrix.transformPosition(blendCx, blendCy, blendCz, tmpVec);
+        float centerDist = (float) Math.sqrt(tmpVec.lengthSquared());
+        float radius = blendRadius * settings.scale;
+        dmax = centerDist + radius;
+        float range = 2f * radius;
         int buckets = layers * pc;
         if (bucketStart.length < buckets + 1) {
             bucketStart = new int[buckets + 1];
@@ -567,7 +589,7 @@ public final class PbrModelRenderer {
         }
         java.util.Arrays.fill(bucketStart, 0, buckets + 1, 0);
         for (int i = 0; i < n; i++) {
-            int layer = Math.min(layers - 1, (int) ((dmax - candDist[i]) / range * layers)); // 最远的在第 0 层
+            int layer = Math.max(0, Math.min(layers - 1, (int) ((dmax - candDist[i]) / range * layers))); // 最远的在第 0 层
             int bucket = layer * pc + candPart[i];
             bucketOf[i] = bucket;
             bucketStart[bucket + 1]++;
@@ -578,6 +600,20 @@ public final class PbrModelRenderer {
         System.arraycopy(bucketStart, 0, bucketCursor, 0, buckets + 1);
         for (int i = 0; i < n; i++) {
             sortedIdx[bucketCursor[bucketOf[i]]++] = i;
+        }
+        // 每个（层, 部件）桶内再按精确距离从远到近排序：同一部件内的三角形顺序因此与层边界无关，
+        // 不会在层与层之间来回翻动（正数 float 的位模式与数值同序，用 MAX_VALUE 减去它得到降序）
+        for (int k = 0; k < n; k++) {
+            int i = sortedIdx[k];
+            sortKeys[k] = ((long) (Integer.MAX_VALUE - Float.floatToIntBits(candDist[i])) << 32) | i;
+        }
+        for (int b = 0; b < buckets; b++) {
+            if (bucketStart[b + 1] - bucketStart[b] > 1) {
+                java.util.Arrays.sort(sortKeys, bucketStart[b], bucketStart[b + 1]);
+            }
+        }
+        for (int k = 0; k < n; k++) {
+            sortedIdx[k] = (int) (sortKeys[k] & 0xffffffffL);
         }
         for (int b = 0; b < buckets; b++) {
             int start = bucketStart[b], end = bucketStart[b + 1];
