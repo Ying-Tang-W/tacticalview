@@ -100,7 +100,12 @@ public final class PbrModelRenderer {
                     .withCull(false)
                     .build());
 
-    /** 半透明版本：标准 alpha 混合，写入深度（否则会被之后绘制的天空等盖掉；先画不透明部分，再画它）。 */
+    /**
+     * 半透明版本：标准 alpha 混合，做深度测试但不写深度。
+     * 半透明部件按"部件中心"排序，丝带这类大部件排序不可能精确；如果写深度，先画的丝带会把
+     * 它后面的腿整块挡掉（深度测试不通过）。不写深度时，后面的东西仍会被叠加画出来，只是叠加顺序可能略有偏差。
+     * 比较方式沿用 DEFAULT 的（本版本是反向 Z）。
+     */
     private static final RenderPipeline PIPELINE_BLEND = RenderPipelines.register(
             RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
                     .withLocation(Identifier.fromNamespaceAndPath(TacticalViewClient.MOD_ID, "pipeline/pbr_static_blend"))
@@ -112,7 +117,7 @@ public final class PbrModelRenderer {
                     .withBindGroupLayout(BindGroupLayouts.LIGHTING)
                     .withBindGroupLayout(TEXTURES)
                     .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
-                    .withDepthStencilState(Optional.of(DepthStencilState.DEFAULT))
+                    .withDepthStencilState(Optional.of(new DepthStencilState(DepthStencilState.DEFAULT.depthTest(), false)))
                     .withCull(false)
                     .build());
 
