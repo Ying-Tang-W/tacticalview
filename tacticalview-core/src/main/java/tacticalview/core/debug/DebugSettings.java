@@ -11,6 +11,15 @@ public final class DebugSettings {
     public volatile float emissiveMul = 1f;
     /** true = 不播动画，显示绑定/静息姿态。 */
     public volatile boolean restPose = false;
+    /**
+     * 半透明通道是否写深度（默认 true）。
+     *
+     * <p>true：每个像素只保留最前面那一层半透明——画面最稳，不闪、不出三角块，但被它挡住的东西
+     * （身后的腿、之后才画的云）透不出来。
+     * <p>false：只做深度测试、不写深度——后面的东西都能透出来，但同一像素会叠多层，
+     * 层数随姿态变 → 亮暗跳变。留成开关方便对比两种画面。
+     */
+    public volatile boolean blendDepthWrite = true;
     /** true = 每次切换片段时在聊天栏提示。 */
     public volatile boolean announce = false;
     /** /tv here：把模型重新放到玩家面前。由渲染层赋值。 */
@@ -32,6 +41,7 @@ public final class DebugSettings {
         skyLight = 15f;
         emissiveMul = 1f;
         restPose = false;
+        blendDepthWrite = true;
     }
 
     public float defaultScale() { return defaultScale; }

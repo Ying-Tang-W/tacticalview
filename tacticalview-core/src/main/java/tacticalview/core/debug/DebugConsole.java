@@ -13,7 +13,7 @@ import tacticalview.core.anim.AnimationPlayer;
 public final class DebugConsole {
     public static final List<String> COMMANDS = List.of(
             "help", "status", "list", "play", "next", "prev", "restart", "pause", "resume", "seek", "speed",
-            "mode", "fade", "pose", "scale", "yaw", "offset", "here", "light", "emissive", "announce", "reset");
+            "mode", "fade", "pose", "scale", "yaw", "offset", "here", "light", "emissive", "blenddepth", "announce", "reset");
 
     private final AnimationPlayer player;
     private final DebugSettings s;
@@ -149,6 +149,12 @@ public final class DebugConsole {
                 s.emissiveMul = clamp(Float.parseFloat(a[1]), 0f, 20f);
                 out.add("自发光倍率 " + fmt(s.emissiveMul));
             }
+            case "blenddepth" -> {
+                if (a.length < 2) { out.add("用法：/tv blenddepth <on|off>（当前 " + (s.blendDepthWrite ? "on" : "off")
+                        + "；on = 每像素只保留最前面一层，不闪但挡后面；off = 能透出后面的腿/云，但会叠层跳变）"); return; }
+                s.blendDepthWrite = a[1].equalsIgnoreCase("on");
+                out.add("半透明写深度 " + (s.blendDepthWrite ? "开（不闪，但挡后面）" : "关（能透，但会闪）"));
+            }
             case "announce" -> {
                 if (a.length < 2) { out.add("用法：/tv announce <on|off>（当前 " + (s.announce ? "on" : "off") + "）"); return; }
                 s.announce = a[1].equalsIgnoreCase("on");
@@ -173,7 +179,7 @@ public final class DebugConsole {
         out.add("/tv status | list | play <序号|名称> | next | prev | restart");
         out.add("/tv pause | resume | seek <秒> | speed <x> | fade <秒> | mode <playlist|loop|once>");
         out.add("/tv pose <anim|rest> | scale <x> | yaw <度> | offset <x y z> | here");
-        out.add("/tv light <方块> <天空> | emissive <x> | announce <on|off> | reset");
+        out.add("/tv light <方块> <天空> | emissive <x> | blenddepth <on|off> | announce <on|off> | reset");
     }
 
     private void status(List<String> out) {

@@ -1,6 +1,5 @@
 package tacticalview.fabric.render;
 
-import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -100,7 +99,7 @@ public final class PbrModelRenderer {
                     .withCull(false)
                     .build());
 
-    /** 半透明版本：标准 alpha 混合，写入深度（否则会被之后绘制的天空等盖掉；先画不透明部分，再画它）。 */
+    /** 半透明版本：标准 alpha 混合 + <b>写深度</b>。写深度是"不闪"的来源——每个像素只保留最前面那一层。 */
     private static final RenderPipeline PIPELINE_BLEND = RenderPipelines.register(
             RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
                     .withLocation(Identifier.fromNamespaceAndPath(TacticalViewClient.MOD_ID, "pipeline/pbr_static_blend"))
@@ -113,6 +112,27 @@ public final class PbrModelRenderer {
                     .withBindGroupLayout(TEXTURES)
                     .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
                     .withDepthStencilState(Optional.of(DepthStencilState.DEFAULT))
+                    .withCull(false)
+                    .build());
+
+    /**
+     * 对照用的半透明管线：只做深度测试、<b>不写深度</b>。
+     *
+     * <p>不写深度时，飘带后面/之后画的东西都能透出来（云就是"之后"画的），代价是同一个像素会被
+     * 多层半透明叠加，层数随姿态变化 → 亮暗跳变。由 {@code /tv blenddepth off} 切换，用来对比。
+     */
+    private static final RenderPipeline PIPELINE_BLEND_NODEPTH = RenderPipelines.register(
+            RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+                    .withLocation(Identifier.fromNamespaceAndPath(TacticalViewClient.MOD_ID, "pipeline/pbr_static_blend_nodepth"))
+                    .withVertexShader(SHADER)
+                    .withFragmentShader(SHADER)
+                    .withVertexBinding(0, FORMAT)
+                    .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+                    .withBindGroupLayout(BindGroupLayouts.FOG)
+                    .withBindGroupLayout(BindGroupLayouts.LIGHTING)
+                    .withBindGroupLayout(TEXTURES)
+                    .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
+                    .withDepthStencilState(Optional.of(new DepthStencilState(DepthStencilState.DEFAULT.depthTest(), false)))
                     .withCull(false)
                     .build());
 
@@ -135,6 +155,18 @@ public final class PbrModelRenderer {
         final Vector3f factors = new Vector3f();
         float emissiveStrength = 1f;
         boolean blend;
+        /**
+         * 半透明部件的固定绘制层序（数字小的先画）：身体 → 衣服 → 飘带。
+         *
+         * <p>为什么不用"按离相机距离排序"：距离是逐帧变的，部件之间的先后会在两帧之间整体互换，
+         * 而 alpha 叠加对顺序敏感——一互换，重叠处的颜色就跳一下。更要紧的是排序是按<b>部件包围盒中心</b>
+         * 算的：飘带这种长长的拖尾，中心远在身后，于是它被当成"远"的、先画，可它拖在身前的那些三角形
+         * 先写了深度，后面画的腿就被深度测试整片剔掉了——"透过飘带看不见腿"。
+         *
+         * <p>固定层序 + 深度测试 + 写深度三者配合：谁在前面由深度测试决定（正确），
+         * 谁先参与混合由层序决定（稳定）。顺序一帧都不变，所以不会因为排序抖动而闪。
+         */
+        int order;
         float dist2;
         GpuBuffer vertexBuffer, indexBuffer;
         GpuTextureView baseColor, metalRough, normal, emissive;
@@ -221,7 +253,7 @@ public final class PbrModelRenderer {
                     }
                 }
                 int tris = 0;
-                java.util.Map<Integer, BufferedImage> decoded = new java.util.HashMap<>();
+                java.util.Map<Integer, NativeImage> decoded = new java.util.HashMap<>();
                 for (Part part : built) {
                     if (part.material >= 0 && part.material < g.materials.size()) {
                         GltfModel.Material mat = g.materials.get(part.material);
@@ -229,11 +261,18 @@ public final class PbrModelRenderer {
                         // 不看 alphaMode（很多导出的模型没标 BLEND，但贴图里带着渐变透明度）：
                         // 直接看这个部件的 UV 实际采到的贴图区域有没有半透明
                         if (mat.baseColorImage >= 0) {
-                            BufferedImage img = decoded.computeIfAbsent(mat.baseColorImage, i -> decode(g, i));
+                            NativeImage img = decoded.computeIfAbsent(mat.baseColorImage, i -> decode(g, i));
                             part.blend = usesTranslucentTexels(part.uvs, img);
                         }
+                        part.order = drawOrder(mat.name, part.material);
                     }
                     tris += part.indices.length / 3;
+                }
+                // 解码出来的图只用来读 alpha，判完就释放
+                for (NativeImage img : decoded.values()) {
+                    if (img != null) {
+                        img.close();
+                    }
                 }
                 // 不透明部分在前，半透明在后
                 built.sort(java.util.Comparator.comparing((Part pt) -> pt.blend));
@@ -275,17 +314,41 @@ public final class PbrModelRenderer {
         }
     }
 
-    private static BufferedImage decode(GltfModel g, int imageIndex) {
+    /**
+     * 半透明部件的固定绘制层序：0 = 身体/腿/皮肤，1 = 衣服/裙摆，2 = 飘带（最后画）。
+     *
+     * <p>身体先画，飘带最后画——这样"飘带在前面、腿在后面"时，腿已经在帧缓冲里，
+     * 飘带混合上去就能看见腿；反过来（飘带在腿后面）深度测试会把它挡掉，不会穿模。
+     */
+    private static int drawOrder(String materialName, int materialIndex) {
+        String n = materialName == null ? "" : materialName.toLowerCase(java.util.Locale.ROOT);
+        if (n.contains("streamer") || n.contains("piaodai") || n.contains("ribbon")) {
+            return 2;
+        }
+        if (n.contains("leg") || n.contains("skin") || n.contains("face") || n.contains("body")) {
+            return 0;
+        }
+        return 1;
+    }
+
+    /**
+     * 解码贴图，只为了在 CPU 侧读 alpha。必须用 {@link NativeImage}：
+     * {@code ImageIO} 在游戏里会失败（Knot 类加载器下拿不到 AWT 的编解码插件 / 临时文件不可写），
+     * 失败后 {@code img == null}，于是"这个部件透不透"全部判成不透——整份模型变成完全不透明，
+     * 表现就是"飘带像塑料、透不过去"，而且日志里只有一行 {@code PBR translucent parts: 0}。
+     */
+    private static NativeImage decode(GltfModel g, int imageIndex) {
         try {
-            return ImageIO.read(new java.io.ByteArrayInputStream(g.images.get(imageIndex).data));
+            byte[] data = g.images.get(imageIndex).data;
+            return data == null ? null : NativeImage.read(data);
         } catch (Exception e) {
             return null;
         }
     }
 
     /** 按顶点 UV 采样贴图 alpha：超过 3% 的采样点 alpha < 245 就认为这个部件是半透明的。 */
-    private static boolean usesTranslucentTexels(float[] uvs, BufferedImage img) {
-        if (img == null || !img.getColorModel().hasAlpha()) {
+    private static boolean usesTranslucentTexels(float[] uvs, NativeImage img) {
+        if (img == null) {
             return false;
         }
         int n = uvs.length / 2, hits = 0, step = Math.max(1, n / 4000);
@@ -295,7 +358,7 @@ public final class PbrModelRenderer {
             float v = uvs[i * 2 + 1] - (float) Math.floor(uvs[i * 2 + 1]);
             int x = Math.min(img.getWidth() - 1, (int) (u * img.getWidth()));
             int y = Math.min(img.getHeight() - 1, (int) (v * img.getHeight()));
-            if ((img.getRGB(x, y) >>> 24) < 245) hits++;
+            if ((img.getPixel(x, y) >>> 24) < 245) hits++;
             samples++;
         }
         return samples > 0 && hits * 100L > samples * 3L;
@@ -361,6 +424,13 @@ public final class PbrModelRenderer {
         }
     }
 
+    /** 1x1 纯色贴图，直接造 NativeImage（不经 ImageIO，见 {@link #texture} 里的说明）。 */
+    private static NativeImage solidImage(int r, int g, int b) {
+        NativeImage img = new NativeImage(1, 1, false);
+        img.setPixel(0, 0, 0xFF000000 | (r << 16) | (g << 8) | b);
+        return img;
+    }
+
     /** 同一张图片只上传一次；没有图片时用 1x1 纯色贴图（同色共用）。 */
     private GpuTextureView texture(GpuDevice device, CommandEncoder encoder, int imageIndex, int r, int g, int b)
             throws Exception {
@@ -376,21 +446,15 @@ public final class PbrModelRenderer {
                 return cached;
             }
         }
-        byte[] png;
-        if (real) {
-            png = gltf.images.get(imageIndex).data;
-        } else {
-            BufferedImage solid = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
-            solid.setRGB(0, 0, 0xFF000000 | (r << 16) | (g << 8) | b);
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            ImageIO.write(solid, "png", bos);
-            png = bos.toByteArray();
-        }
-        try (NativeImage image = NativeImage.read(png)) {
+        // 贴图一律用 NativeImage 走：真实贴图直接读 PNG 字节，缺图时现造 1x1。
+        // 不能用 ImageIO——它要靠临时文件做缓存，受限环境下会抛 "Can't create cache file!"，
+        // 一抛就整份模型上传失败（模型直接不显示），而且日志只有一行不容易看出来。
+        NativeImage image = real ? NativeImage.read(gltf.images.get(imageIndex).data) : solidImage(r, g, b);
+        try (NativeImage img = image) {
             GpuTexture tex = device.createTexture(() -> "TacticalView image " + imageIndex,
                     GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST,
-                    GpuFormat.RGBA8_UNORM, image.getWidth(), image.getHeight(), 1, 1);
-            encoder.writeToTexture(tex, image);
+                    GpuFormat.RGBA8_UNORM, img.getWidth(), img.getHeight(), 1, 1);
+            encoder.writeToTexture(tex, img);
             ownedTextures.add(tex);
             GpuTextureView view = device.createTextureView(tex);
             if (real) {
@@ -427,16 +491,12 @@ public final class PbrModelRenderer {
             // 模型空间里把骨盆挪到原点、脚底放到 y=0，缩放/转向都绕脚下中心
             modelMatrix.translate(-skinnedModel.pivotX, -skinnedModel.restMinY, -skinnedModel.pivotZ);
         }
-        // 半透明部件按离相机的距离从远到近排序（部件包围盒中心，相机在原点）
-        org.joml.Vector3f c = new org.joml.Vector3f();
-        for (Part part : parts) {
-            if (!part.blend) continue;
-            float[] bb = part.bounds;
-            modelMatrix.transformPosition((bb[0] + bb[3]) * 0.5f, (bb[1] + bb[4]) * 0.5f, (bb[2] + bb[5]) * 0.5f, c);
-            part.dist2 = c.lengthSquared();
-        }
+        // 半透明部件的绘制次序：不透明在前；半透明内部按固定层序（身体 → 衣服 → 飘带），
+        // 同层按材质下标。完全不看距离——距离逐帧变，部件先后会在两帧之间整体互换，
+        // 重叠处的混合结果就跟着跳（"变亮/变暗/透明度消失"）。谁在前面交给深度测试。
         parts.sort(java.util.Comparator.comparing((Part pt) -> pt.blend)
-                .thenComparing((Part pt) -> pt.blend ? -pt.dist2 : 0f));
+                .thenComparing((Part pt) -> pt.blend ? pt.order : 0)
+                .thenComparing((Part pt) -> pt.material));
     }
 
     /**
@@ -504,13 +564,16 @@ public final class PbrModelRenderer {
         GpuSampler clamp = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
 
         pass.pushDebugGroup(() -> "TacticalView PBR");
-        boolean currentBlend = false;
+        // 0 = 不透明，1 = 半透明（写深度，默认），2 = 半透明（不写深度，对照用）
+        RenderPipeline blendPipe = settings.blendDepthWrite ? PIPELINE_BLEND : PIPELINE_BLEND_NODEPTH;
+        int currentState = 0;
         pass.setPipeline(RenderSystem.getCompiledPipeline(PIPELINE));
         RenderSystem.bindDefaultUniforms(pass);
         for (Part part : parts) {
-            if (part.blend != currentBlend) {
-                currentBlend = part.blend;
-                pass.setPipeline(RenderSystem.getCompiledPipeline(currentBlend ? PIPELINE_BLEND : PIPELINE));
+            int state = part.blend ? (settings.blendDepthWrite ? 1 : 2) : 0;
+            if (state != currentState) {
+                currentState = state;
+                pass.setPipeline(RenderSystem.getCompiledPipeline(state == 0 ? PIPELINE : blendPipe));
                 RenderSystem.bindDefaultUniforms(pass);
             }
             if (part.vertexBuffer == null) {

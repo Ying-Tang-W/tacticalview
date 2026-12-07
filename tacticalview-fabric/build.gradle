@@ -69,3 +69,11 @@ jar {
         rename { "${it}_${archivesNameValue}" }
     }
 }
+// 开发期自动测试：gradlew runClient -Ptvargs="-Dtv.test.clip=7 -Dtv.test.speed=0.05"
+// 把 -P 里的内容原样塞进 runClient 的 JVM 参数（-D 是给游戏进程的，不是给 Gradle 的）。
+tasks.matching { it.name == 'runClient' }.configureEach {
+    def extra = project.findProperty('tvargs')
+    if (extra != null) {
+        jvmArgs(extra.toString().trim().split(/\s+/) as List)
+    }
+}

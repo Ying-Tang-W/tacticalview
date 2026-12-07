@@ -6,6 +6,7 @@ import org.slf4j.LoggerFactory;
 import tacticalview.core.event.EventBus;
 import tacticalview.core.lod.LodSelector;
 import tacticalview.fabric.debug.TvCommands;
+import tacticalview.fabric.debug.AutoTest;
 import tacticalview.fabric.render.TacticalRenderer;
 
 /** 客户端入口。阶段 2 起在这里注册资源加载、实体渲染器、调试面板。 */
@@ -27,5 +28,7 @@ public class TacticalViewClient implements ClientModInitializer {
 
         // 调试指令：游戏内输入 /tv help
         TvCommands.register();
+        // 开发期自动截图：gradlew runClient -Ptvargs="-Dtv.test.clip=7 ..."
+        AutoTest.register();
     }
 }
